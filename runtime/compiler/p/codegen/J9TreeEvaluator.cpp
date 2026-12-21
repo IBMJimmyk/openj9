@@ -14019,7 +14019,9 @@ static TR::Register *inlineIntrinsicCompress(TR::Node *node, TR::CodeGenerator *
         generateTrg1Src2Instruction(cg, TR::InstOpCode::add, node, tempReg, tempReg, temp2Reg);
 
         generateLabelInstruction(cg, TR::InstOpCode::label, node, vectorDiff16Pt2Label);
+#if JAVA_SPEC_VERSION >= 21
         generateTrg1Src2Instruction(cg, TR::InstOpCode::subf, node, remainingReg, tempReg, remainingReg);
+#endif /* JAVA_SPEC_VERSION >= 21 */
         generateTrg1Src2Instruction(cg, TR::InstOpCode::vpkuhum, node, vec3Reg, vec1Reg, vec2Reg);
         generateShiftLeftImmediateLong(cg, node, tempReg, tempReg, 56);
         generateSrc3Instruction(cg, TR::InstOpCode::stxvll, node, vec3Reg, outputAddressReg, tempReg);
@@ -14042,7 +14044,9 @@ static TR::Register *inlineIntrinsicCompress(TR::Node *node, TR::CodeGenerator *
         generateTrg1Src1Instruction(cg, TR::InstOpCode::vclzd, node, vec2Reg, vec2Reg);
         generateTrg1Src1Instruction(cg, TR::InstOpCode::mfvsrd, node, tempReg, vec2Reg);
         generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::sradi, node, tempReg, tempReg, 3);
+#if JAVA_SPEC_VERSION >= 21
         generateTrg1Src2Instruction(cg, TR::InstOpCode::subf, node, remainingReg, tempReg, remainingReg);
+#endif /* JAVA_SPEC_VERSION >= 21 */
         generateTrg1Src2Instruction(cg, TR::InstOpCode::vpkuhum, node, vec2Reg, vec1Reg, vec1Reg);
         generateShiftLeftImmediateLong(cg, node, tempReg, tempReg, 56);
         generateSrc3Instruction(cg, TR::InstOpCode::stxvll, node, vec2Reg, outputAddressReg, tempReg);
