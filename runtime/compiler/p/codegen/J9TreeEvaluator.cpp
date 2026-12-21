@@ -13684,22 +13684,23 @@ static TR::Register *inlineIntrinsicCompress(TR::Node *node, TR::CodeGenerator *
     TR::LabelSymbol *load8ElementLabel = generateLabelSymbol(cg);
     TR::LabelSymbol *load4ElementLabel = generateLabelSymbol(cg);
     TR::LabelSymbol *load1ElementLabel = nullptr;
+    TR::LabelSymbol *storeResidueDiffLabel = nullptr;
+    TR::LabelSymbol *store4DiffLabel = nullptr;
     TR::LabelSymbol *scalarDiffLabel = nullptr;
-    TR::LabelSymbol *vectorDiff16Label = nullptr;
-    TR::LabelSymbol *vectorDiff16Pt2Label = nullptr;
-    TR::LabelSymbol *vectorDiff8Label = nullptr;
+    TR::LabelSymbol *vectorDiff16Label = generateLabelSymbol(cg);
+    TR::LabelSymbol *vectorDiff16Pt2Label = generateLabelSymbol(cg);
+    TR::LabelSymbol *vectorDiff8Label = generateLabelSymbol(cg);
     TR::LabelSymbol *resultLabel = generateLabelSymbol(cg);
     TR::LabelSymbol *doneLabel = generateLabelSymbol(cg);
 
-    if (isAtLeastP10) {
-        vectorDiff16Label = generateLabelSymbol(cg);
-        vectorDiff16Pt2Label = generateLabelSymbol(cg);
-        vectorDiff8Label = generateLabelSymbol(cg);
-    } else {
+    if (!isAtLeastP10) {
         load1ElementLabel = generateLabelSymbol(cg);
+        storeResidueDiffLabel = generateLabelSymbol(cg);
+        store4DiffLabel = generateLabelSymbol(cg);
         scalarDiffLabel = generateLabelSymbol(cg);
     }
 
+    //TODO: double check exclude GPR0
     int32_t numRegs = 14; // 6 GPR, 6 VRF, 2 CCR
     TR::RegisterDependencyConditions *deps
         = new (cg->trHeapMemory()) TR::RegisterDependencyConditions(0, numRegs, cg->trMemory());
@@ -13915,11 +13916,10 @@ static TR::Register *inlineIntrinsicCompress(TR::Node *node, TR::CodeGenerator *
 
     if (isAtLeastP9) {
         generateTrg1Src2Instruction(cg, TR::InstOpCode::vcmpneb_r, node, vec3Reg, vec3Reg, constZeroVecReg);
-        generateConditionalBranchInstruction(cg, TR::InstOpCode::bne, node,
-            !isAtLeastP10 ? scalarDiffLabel : vectorDiff16Label, cr6Reg);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::bne, node, vectorDiff16Label, cr6Reg);
     } else {
         generateTrg1Src2Instruction(cg, TR::InstOpCode::vcmpequb_r, node, vec3Reg, vec3Reg, constZeroVecReg);
-        generateConditionalBranchInstruction(cg, TR::InstOpCode::bge, node, scalarDiffLabel, cr6Reg);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::bge, node, vectorDiff16Label, cr6Reg);
     }
 
     generateTrg1Src2Instruction(cg, TR::InstOpCode::vpkuhum, node, vec3Reg, vec1Reg, vec2Reg);
@@ -14052,6 +14052,105 @@ static TR::Register *inlineIntrinsicCompress(TR::Node *node, TR::CodeGenerator *
         generateSrc3Instruction(cg, TR::InstOpCode::stxvll, node, vec2Reg, outputAddressReg, tempReg);
         generateLabelInstruction(cg, TR::InstOpCode::b, node, resultLabel);
     } else {
+        generateLabelInstruction(cg, TR::InstOpCode::label, node, vectorDiff16Label);
+        generateTrg1Src1Instruction(cg, TR::InstOpCode::vclzd, node, vec3Reg, vec3Reg);
+        generateTrg1Src1Instruction(cg, TR::InstOpCode::mfvsrd, node, tempReg, vec3Reg);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::sradi, node, tempReg, tempReg, 3);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::cmpli8, node, cr0Reg, tempReg, 8);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::bne, node, vectorDiff16Pt2Label, cr0Reg);
+
+        generateTrg1Src1Instruction(cg, TR::InstOpCode::mfvsrld, node, temp2Reg, vec3Reg);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::sradi, node, temp2Reg, temp2Reg, 3);
+        generateTrg1Src2Instruction(cg, TR::InstOpCode::add, node, tempReg, tempReg, temp2Reg);
+
+        generateLabelInstruction(cg, TR::InstOpCode::label, node, vectorDiff16Pt2Label);
+#if JAVA_SPEC_VERSION >= 21
+        generateTrg1Src2Instruction(cg, TR::InstOpCode::subf, node, remainingReg, tempReg, remainingReg);
+#endif /* JAVA_SPEC_VERSION >= 21 */
+        generateTrg1Src2Instruction(cg, TR::InstOpCode::vpkuhum, node, vec3Reg, vec1Reg, vec2Reg);
+
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::cmpli8, node, cr0Reg, tempReg, 0);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::beq, node, resultLabel, cr0Reg);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::cmpli8, node, cr0Reg, tempReg, 4);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::blt, node, storeResidueDiffLabel, cr0Reg);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::cmpli8, node, cr0Reg, tempReg, 8);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::blt, node, store4DiffLabel, cr0Reg);
+
+        generateTrg1Src1Instruction(cg, TR::InstOpCode::mfvsrd, node, temp2Reg, vec3Reg);
+        if (isLE) {
+            generateMemSrc1Instruction(cg, TR::InstOpCode::stdbrx, node,
+                TR::MemoryReference::createWithIndexReg(cg, NULL, outputAddressReg, 8), temp2Reg);
+        } else {
+            generateMemSrc1Instruction(cg, TR::InstOpCode::stdx, node,
+                TR::MemoryReference::createWithIndexReg(cg, NULL, outputAddressReg, 8), temp2Reg);
+        }
+
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::addic_r, node, tempReg, tempReg, -8);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::beq, node, resultLabel, cr0Reg);
+
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::addi, node, inputAddressReg, inputAddressReg, 16);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::addi, node, outputAddressReg, outputAddressReg, 8);
+
+        generateTrg1Src2ImmInstruction(cg, TR::InstOpCode::xxpermdi, node, vec3Reg, vec3Reg, vec3Reg, 3);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::cmpli8, node, cr0Reg, tempReg, 4);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::blt, node, storeResidueDiffLabel, cr0Reg);
+
+        generateLabelInstruction(cg, TR::InstOpCode::label, node, store4DiffLabel);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::xxspltw, node, vec1Reg, vec3Reg, 0);
+        generateTrg1Src1Instruction(cg, TR::InstOpCode::mfvsrwz, node, tempReg, vec1Reg);
+
+        if (isLE) {
+            generateMemSrc1Instruction(cg, TR::InstOpCode::stwbrx, node,
+                TR::MemoryReference::createWithIndexReg(cg, NULL, outputAddressReg, 4), tempReg);
+        } else {
+            generateMemSrc1Instruction(cg, TR::InstOpCode::stwx, node,
+                TR::MemoryReference::createWithIndexReg(cg, NULL, outputAddressReg, 4), tempReg);
+        }
+
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::addic_r, node, tempReg, tempReg, -4);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::beq, node, resultLabel, cr0Reg);
+
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::addi, node, inputAddressReg, inputAddressReg, 8);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::addi, node, outputAddressReg, outputAddressReg, 4);
+
+        generateLabelInstruction(cg, TR::InstOpCode::label, node, storeResidueDiffLabel);
+        generateTrg1MemInstruction(cg, TR::InstOpCode::lhz, node, tempReg,
+            TR::MemoryReference::createWithDisplacement(cg, inputAddressReg, 0, 2));
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::andi_r, node, temp2Reg, tempReg, 0xFF00);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::bne, node, resultLabel, cr0Reg);
+        generateMemSrc1Instruction(cg, TR::InstOpCode::stb, node,
+            TR::MemoryReference::createWithDisplacement(cg, outputAddressReg, 0, 1), tempReg);
+
+        generateTrg1MemInstruction(cg, TR::InstOpCode::lhz, node, tempReg,
+            TR::MemoryReference::createWithDisplacement(cg, inputAddressReg, 2, 2));
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::andi_r, node, temp2Reg, tempReg, 0xFF00);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::bne, node, resultLabel, cr0Reg);
+        generateMemSrc1Instruction(cg, TR::InstOpCode::stb, node,
+            TR::MemoryReference::createWithDisplacement(cg, outputAddressReg, 1, 1), tempReg);
+
+        generateTrg1MemInstruction(cg, TR::InstOpCode::lhz, node, tempReg,
+            TR::MemoryReference::createWithDisplacement(cg, inputAddressReg, 4, 2));
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::andi_r, node, temp2Reg, tempReg, 0xFF00);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::bne, node, resultLabel, cr0Reg);
+        generateMemSrc1Instruction(cg, TR::InstOpCode::stb, node,
+            TR::MemoryReference::createWithDisplacement(cg, outputAddressReg, 2, 1), tempReg);
+        generateLabelInstruction(cg, TR::InstOpCode::b, node, resultLabel);
+
+        generateLabelInstruction(cg, TR::InstOpCode::label, node, vectorDiff8Label);
+        generateTrg1Src2Instruction(cg, TR::InstOpCode::vpkuhum, node, vec2Reg, vec2Reg, vec2Reg);
+        generateTrg1Src1Instruction(cg, TR::InstOpCode::vclzd, node, vec2Reg, vec2Reg);
+        generateTrg1Src1Instruction(cg, TR::InstOpCode::mfvsrd, node, tempReg, vec2Reg);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::sradi, node, tempReg, tempReg, 3);
+#if JAVA_SPEC_VERSION >= 21
+        generateTrg1Src2Instruction(cg, TR::InstOpCode::subf, node, remainingReg, tempReg, remainingReg);
+#endif /* JAVA_SPEC_VERSION >= 21 */
+        generateTrg1Src2Instruction(cg, TR::InstOpCode::vpkuhum, node, vec3Reg, vec1Reg, vec1Reg);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::cmpli8, node, cr0Reg, tempReg, 0);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::beq, node, resultLabel, cr0Reg);
+        generateTrg1Src1ImmInstruction(cg, TR::InstOpCode::cmpli8, node, cr0Reg, tempReg, 4);
+        generateConditionalBranchInstruction(cg, TR::InstOpCode::blt, node, storeResidueDiffLabel, cr0Reg);
+        generateLabelInstruction(cg, TR::InstOpCode::b, node, store4DiffLabel);
+
         /*
          * Unrolled element by element section.
          * 1-16 elements left to be processed at this point. At least 1 is non-Latin1.
@@ -14147,10 +14246,10 @@ static TR::Register *inlineIntrinsicCompress(TR::Node *node, TR::CodeGenerator *
 
         if (isAtLeastP9) {
             generateTrg1Src2Instruction(cg, TR::InstOpCode::vcmpneh_r, node, vec2Reg, vec2Reg, constZeroVecReg);
-            generateConditionalBranchInstruction(cg, TR::InstOpCode::bne, node, scalarDiffLabel, cr6Reg);
+            generateConditionalBranchInstruction(cg, TR::InstOpCode::bne, node, vectorDiff8Label, cr6Reg);
         } else {
             generateTrg1Src2Instruction(cg, TR::InstOpCode::vcmpequh_r, node, vec2Reg, vec2Reg, constZeroVecReg);
-            generateConditionalBranchInstruction(cg, TR::InstOpCode::bge, node, scalarDiffLabel, cr6Reg);
+            generateConditionalBranchInstruction(cg, TR::InstOpCode::bge, node, vectorDiff8Label, cr6Reg);
         }
 
         generateTrg1Src2Instruction(cg, TR::InstOpCode::vpkuhum, node, vec2Reg, vec1Reg, vec1Reg);
