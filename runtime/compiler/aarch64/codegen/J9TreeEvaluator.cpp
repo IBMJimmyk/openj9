@@ -7230,6 +7230,193 @@ static TR::Register *inlineStringLatin1Inflate(TR::Node *node, TR::CodeGenerator
     return NULL;
 }
 
+static TR::Register *inlineStringUTF16Compress(TR::Node *node, TR::CodeGenerator *cg)
+{
+    TR_ASSERT_FATAL(cg->getSupportsInlineStringUTF16Compress(), "Inlining of StringUTF16.compress not supported");
+    TR_ASSERT_FATAL(!TR::Compiler->om.canGenerateArraylets(),
+        "StringLatin1.inflate intrinsic is not supported with arraylets");
+    TR_ASSERT_FATAL_WITH_NODE(node, node->getNumChildren() == 5,
+        "Wrong number of children in inlineStringUTF16Compress");
+
+    TR::Node *inputOffsetNode = node->getChild(1);
+    TR::Node *outputOffsetNode = node->getChild(3);
+
+    TR::Register *inputAddressReg = cg->gprClobberEvaluate(node->getChild(0));
+    TR::Register *inputOffsetReg = cg->gprClobberEvaluate(inputOffsetNode);
+    TR::Register *outputAddressReg = cg->gprClobberEvaluate(node->getChild(2));
+    TR::Register *outputOffsetReg = cg->gprClobberEvaluate(outputOffsetNode);
+    TR::Register *resultReg = cg->gprClobberEvaluate(node->getChild(4));
+
+    TR::Register *tempReg = inputOffsetReg;
+    TR::Register *temp2Reg = outputOffsetReg;
+    TR::Register *remainingReg = cg->allocateRegister(TR_GPR);
+
+    TR::Register *vec1Reg = cg->allocateRegister(TR_VRF);
+    TR::Register *vec2Reg = cg->allocateRegister(TR_VRF);
+    TR::Register *vec3Reg = cg->allocateRegister(TR_VRF);
+
+    TR::LabelSymbol *startLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *load16ElementLoopLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *vectorDiffLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *diffLoopLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *load8ElementLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *load4ElementLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *load1ElementLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *resultLabel = generateLabelSymbol(cg);
+    TR::LabelSymbol *doneLabel = generateLabelSymbol(cg);
+
+    int32_t numRegs = 9; // 6 GPR, 3 VRF
+    TR::RegisterDependencyConditions *deps
+        = new (cg->trHeapMemory()) TR::RegisterDependencyConditions(0, numRegs, cg->trMemory());
+    deps->addPostCondition(inputAddressReg, TR::RealRegister::NoReg);
+    deps->addPostCondition(inputOffsetReg, TR::RealRegister::NoReg);
+    deps->addPostCondition(outputAddressReg, TR::RealRegister::NoReg);
+    deps->addPostCondition(outputOffsetReg, TR::RealRegister::NoReg);
+    deps->addPostCondition(resultReg, TR::RealRegister::NoReg);
+    deps->addPostCondition(remainingReg, TR::RealRegister::NoReg);
+    deps->addPostCondition(vec1Reg, TR::RealRegister::NoReg);
+    deps->addPostCondition(vec2Reg, TR::RealRegister::NoReg);
+    deps->addPostCondition(vec3Reg, TR::RealRegister::NoReg);
+
+    cg->generateDebugCounter(
+        TR::DebugCounter::debugCounterName(cg->comp(), "inlineIntrinsicCompress/(%s)", cg->comp()->signature()));
+
+    Inst_Label(cg, node, startLabel);
+    startLabel->setStartInternalControlFlow();
+
+    Inst_CompareBranch(cg, OP::cbzw, node, resultReg, doneLabel);
+    Inst_Mov(cg, node, remainingReg, resultReg, false); //false = 32-bit mov
+
+#ifdef J9VM_GC_SPARSE_HEAP_ALLOCATION
+    if (TR::Compiler->om.isOffHeapAllocationEnabled()) {
+        uint32_t dataAddrOffset = static_cast<int32_t>(cg->comp()->fej9()->getOffsetOfContiguousDataAddrField());
+        Inst_Trg1Mem(cg, OP::ldrimmx, node, inputAddressReg, MRef_disp(cg, inputAddressReg, dataAddrOffset));
+        Inst_Trg1Mem(cg, OP::ldrimmx, node, outputAddressReg, MRef_disp(cg, outputAddressReg, dataAddrOffset));
+    } else
+#endif /* J9VM_GC_SPARSE_HEAP_ALLOCATION */
+    {
+        uint32_t hdrSize = static_cast<uint32_t>(TR::Compiler->om.contiguousArrayHeaderSizeInBytes());
+        Inst_Trg1Src1Imm(cg, OP::addimmx, node, inputAddressReg, inputAddressReg, hdrSize);
+        Inst_Trg1Src1Imm(cg, OP::addimmx, node, outputAddressReg, outputAddressReg, hdrSize);
+    }
+
+    if (!inputOffsetNode->isConstZeroValue()) {
+        Inst_Trg1Src2Extended(cg, OP::addextx, node, inputAddressReg, inputAddressReg, inputOffsetReg, TR::EXT_UXTW, 1);
+    }
+    if (!outputOffsetNode->isConstZeroValue()) {
+        Inst_Trg1Src2Extended(cg, OP::addextx, node, outputAddressReg, outputAddressReg, outputOffsetReg, TR::EXT_UXTW, 0);
+    }
+
+    Inst_CompareImm(cg, node, remainingReg, 4, false); //false = 32-bit cmp
+    Inst_ConditionalBranch(cg, node, load1ElementLabel, TR::CC_LT);
+    Inst_CompareImm(cg, node, remainingReg, 8, false); //false = 32-bit cmp
+    Inst_ConditionalBranch(cg, node, load4ElementLabel, TR::CC_LT);
+    Inst_LogicalShiftRightImm(cg, node, tempReg, remainingReg, 4, false); //false = 32 bit shift
+    Inst_CompareBranch(cg, OP::cbzw, node, tempReg, load8ElementLabel);
+
+    Inst_Label(cg, node, load16ElementLoopLabel);
+    Inst_Trg2Mem(cg, OP::vldpoffq, node, vec1Reg, vec2Reg, MRef_disp(cg, inputAddressReg, 0));
+    Inst_Trg1Src2(cg, OP::vuzp2_16b, node, vec3Reg, vec1Reg, vec2Reg);
+    Inst_Trg1Src2(cg, OP::vumaxp4s, node, vec3Reg, vec3Reg, vec3Reg);
+    Inst_Trg1Src1(cg, OP::fmov_dtox, node, temp2Reg, vec3Reg);
+    Inst_CompareBranch(cg, OP::cbnzx, node, temp2Reg, vectorDiffLabel);
+    Inst_Trg1Src2(cg, OP::vuzp1_16b, node, vec3Reg, vec1Reg, vec2Reg);
+    Inst_MemSrc1(cg, OP::vstrpostq, node, MRef_disp(cg, outputAddressReg, 16), vec3Reg);
+    Inst_Trg1Src1Imm(cg, OP::addimmx, node, inputAddressReg, inputAddressReg, 32);
+    Inst_Trg1Src1Imm(cg, OP::subimmw, node, remainingReg, remainingReg, 16);
+    Inst_Trg1Src1Imm(cg, OP::subsimmw, node, tempReg, tempReg, 1);
+    Inst_ConditionalBranch(cg, node, load16ElementLoopLabel, TR::CC_NE);
+
+    Inst_CompareBranch(cg, OP::cbzw, node, remainingReg, doneLabel);
+    Inst_CompareImm(cg, node, remainingReg, 4, false); //false = 32-bit cmp
+    Inst_ConditionalBranch(cg, node, load1ElementLabel, TR::CC_LT);
+    Inst_CompareImm(cg, node, remainingReg, 8, false); //false = 32-bit cmp
+    Inst_ConditionalBranch(cg, node, load4ElementLabel, TR::CC_LT);
+    Inst_Branch(cg, node, load8ElementLabel);
+
+    Inst_Label(cg, node, vectorDiffLabel);
+    Inst_Trg1Imm(cg, OP::movzw, node, temp2Reg, 0xFF00);
+    Inst_Label(cg, node, diffLoopLabel);
+    Inst_Trg1Mem(cg, OP::ldrshpostw, node, tempReg, MRef_disp(cg, inputAddressReg, 2));
+    Inst_Test(cg, node, tempReg, temp2Reg, false);
+    Inst_ConditionalBranch(cg, node, resultLabel, TR::CC_NE);
+    Inst_MemSrc1(cg, OP::strbpost, node, MRef_disp(cg, outputAddressReg, 1), tempReg);
+#if JAVA_SPEC_VERSION >= 21
+    Inst_Trg1Src1Imm(cg, OP::subimmw, node, remainingReg, remainingReg, 1);
+#endif /* JAVA_SPEC_VERSION >= 21 */
+    Inst_Branch(cg, node, diffLoopLabel);
+
+    Inst_Label(cg, node, load8ElementLabel);
+    Inst_Trg1Mem(cg, OP::vldrimmq, node, vec1Reg, MRef_disp(cg, inputAddressReg, 0));
+    Inst_VectorShiftImmediate(cg, OP::vshrn_8b, node, vec2Reg, vec1Reg, 8);
+    Inst_Trg1Src1(cg, OP::fmov_dtox, node, tempReg, vec2Reg);
+    Inst_CompareBranch(cg, OP::cbnzx, node, tempReg, vectorDiffLabel);
+    Inst_Trg1Src1(cg, OP::vxtn_8b, node, vec2Reg, vec1Reg);
+    Inst_MemSrc1(cg, OP::vstrpostd, node, MRef_disp(cg, outputAddressReg, 8), vec2Reg);
+    Inst_Trg1Src1Imm(cg, OP::subimmw, node, remainingReg, remainingReg, 8);
+    Inst_CompareBranch(cg, OP::cbzw, node, remainingReg, doneLabel);
+    Inst_Trg1Src1Imm(cg, OP::addimmx, node, inputAddressReg, inputAddressReg, 16);
+    Inst_CompareImm(cg, node, remainingReg, 4, false); //false = 32-bit cmp
+    Inst_ConditionalBranch(cg, node, load1ElementLabel, TR::CC_LT);
+
+    Inst_Label(cg, node, load4ElementLabel);
+    Inst_Trg1Mem(cg, OP::vldrimmq, node, vec1Reg, MRef_disp(cg, inputAddressReg, 0));
+    Inst_VectorShiftImmediate(cg, OP::vshrn_8b, node, vec2Reg, vec1Reg, 8);
+    Inst_Trg1Src1(cg, OP::fmov_stow, node, tempReg, vec2Reg);
+    Inst_CompareBranch(cg, OP::cbnzw, node, tempReg, vectorDiffLabel);
+    Inst_Trg1Src1(cg, OP::vxtn_8b, node, vec2Reg, vec1Reg);
+    Inst_MemSrc1(cg, OP::vstrposts, node, MRef_disp(cg, outputAddressReg, 4), vec2Reg);
+    Inst_Trg1Src1Imm(cg, OP::subimmw, node, remainingReg, remainingReg, 4);
+    Inst_CompareBranch(cg, OP::cbzw, node, remainingReg, doneLabel);
+    Inst_Trg1Src1Imm(cg, OP::addimmx, node, inputAddressReg, inputAddressReg, 8);
+
+    Inst_Label(cg, node, load1ElementLabel);
+    Inst_Trg1Imm(cg, OP::movzw, node, temp2Reg, 0xFF00);
+
+    Inst_Trg1Mem(cg, OP::ldrshpostw, node, tempReg, MRef_disp(cg, inputAddressReg, 2));
+    Inst_Test(cg, node, tempReg, temp2Reg, false);
+    Inst_ConditionalBranch(cg, node, resultLabel, TR::CC_NE);
+    Inst_MemSrc1(cg, OP::strbpost, node, MRef_disp(cg, outputAddressReg, 1), tempReg);
+    Inst_Trg1Src1Imm(cg, OP::subimmw, node, remainingReg, remainingReg, 1);
+    Inst_CompareBranch(cg, OP::cbzw, node, remainingReg, doneLabel);
+
+    Inst_Trg1Mem(cg, OP::ldrshpostw, node, tempReg, MRef_disp(cg, inputAddressReg, 2));
+    Inst_Test(cg, node, tempReg, temp2Reg, false);
+    Inst_ConditionalBranch(cg, node, resultLabel, TR::CC_NE);
+    Inst_MemSrc1(cg, OP::strbpost, node, MRef_disp(cg, outputAddressReg, 1), tempReg);
+    Inst_Trg1Src1Imm(cg, OP::subimmw, node, remainingReg, remainingReg, 1);
+    Inst_CompareBranch(cg, OP::cbzw, node, remainingReg, doneLabel);
+
+    Inst_Trg1Mem(cg, OP::ldrshimmw, node, tempReg, MRef_disp(cg, inputAddressReg, 0));
+    Inst_Test(cg, node, tempReg, temp2Reg, false);
+    Inst_ConditionalBranch(cg, node, resultLabel, TR::CC_NE);
+    Inst_MemSrc1(cg, OP::strbimm, node, MRef_disp(cg, outputAddressReg, 0), tempReg);
+#if JAVA_SPEC_VERSION >= 21
+    Inst_Trg1Imm(cg, OP::movzw, node, remainingReg, 0xFF00);
+#else
+    Inst_Branch(cg, node, doneLabel);
+#endif /* JAVA_SPEC_VERSION >= 21 */
+    Inst_Label(cg, node, resultLabel);
+#if JAVA_SPEC_VERSION >= 21
+    Inst_Trg1Src2(cg, OP::subw, node, resultReg, resultReg, remainingReg);
+#else
+    Inst_Trg1Imm(cg, OP::movzw, node, resultReg, 0);
+#endif /* JAVA_SPEC_VERSION >= 21 */
+
+    Inst_Label(cg, node, doneLabel, deps);
+    doneLabel->setEndInternalControlFlow();
+
+    deps->stopUsingDepRegs(cg, resultReg);
+
+    node->setRegister(resultReg);
+
+    for (int32_t i = 0; i < node->getNumChildren(); i++) {
+        cg->decReferenceCount(node->getChild(i));
+    }
+
+    return resultReg;
+}
+
 /**
  * \brief
  *   Generate inlined instructions equivalent to java/lang/StringCoding.hasNegatives or
@@ -7614,6 +7801,16 @@ bool J9::ARM64::CodeGenerator::inlineDirectCall(TR::Node *node, TR::Register *&r
                     return true;
                 }
                 break;
+
+#if JAVA_SPEC_VERSION < 27
+            case TR::java_lang_StringUTF16_compress_CIBII:
+#else
+            case TR::java_lang_StringUTF16_compress0_CIBII:
+#endif /* JAVA_SPEC_VERSION < 27 */
+                if (cg->getSupportsInlineStringUTF16Compress()) {
+                    resultReg = inlineStringUTF16Compress(node, cg);
+                    return true;
+                }
 
             case TR::sun_misc_Unsafe_compareAndSwapInt_jlObjectJII_Z: {
                 // In Java9 and newer this can be either the jdk.internal JNI method or the sun.misc Java wrapper.

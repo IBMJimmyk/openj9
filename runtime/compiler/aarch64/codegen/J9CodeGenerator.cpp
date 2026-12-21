@@ -93,6 +93,13 @@ void J9::ARM64::CodeGenerator::initialize()
     if ((!TR::Compiler->om.canGenerateArraylets()) && (!disableInlineStringLatin1Inflate)) {
         cg->setSupportsInlineStringLatin1Inflate();
     }
+
+    //static const bool disableStringCompressIntrinsic = feGetEnv("TR_DisableStringCompressIntrinsic") != NULL;
+    static const bool disableStringCompressIntrinsic = feGetEnv("TR_EnableStringCompressIntrinsic") == NULL;
+    if (!TR::Compiler->om.canGenerateArraylets() && !disableStringCompressIntrinsic) {
+        cg->setSupportsInlineStringUTF16Compress();
+    }
+
     if (comp->fej9()->hasFixedFrameC_CallingConvention())
         cg->setHasFixedFrameC_CallingConvention();
 
