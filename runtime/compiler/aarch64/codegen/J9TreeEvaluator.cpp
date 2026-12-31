@@ -7392,7 +7392,7 @@ static TR::Register *inlineStringUTF16Compress(TR::Node *node, TR::CodeGenerator
     Inst_ConditionalBranch(cg, node, resultLabel, TR::CC_NE);
     Inst_MemSrc1(cg, OP::strbimm, node, MRef_disp(cg, outputAddressReg, 0), tempReg);
 #if JAVA_SPEC_VERSION >= 21
-    Inst_Trg1Imm(cg, OP::movzw, node, remainingReg, 0xFF00);
+    Inst_Trg1Imm(cg, OP::movzw, node, remainingReg, 0);
 #else
     Inst_Branch(cg, node, doneLabel);
 #endif /* JAVA_SPEC_VERSION >= 21 */
